@@ -1,69 +1,51 @@
 name: Nova APK Builder
 on:
   push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
-permissions:
-  contents: read
-  actions: write
 jobs:
-  select-zip:
+  build:
     runs-on: ubuntu-latest
-    outputs:
-      zip: ${{ steps.pick.outputs.zip }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - id: pick
+      - name: Find newest project ZIP
+        id: project
         shell: bash
         run: |
           set -euo pipefail
-          changed="$(git diff-tree --no-commit-id --name-only -r HEAD | grep -E '^[^/]+\.zip$' | tail -n 1 || true)"
-          if [ -z "$changed" ]; then
-            changed="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %f\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
-          fi
-          if [ -z "$changed" ]; then
-            echo "No ZIP found in the repository root. Upload nova-v16.zip and commit it."
+          zip_file=$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
+          if [ -z "$zip_file" ]; then
+            echo "No project ZIP found in repository root."
             exit 1
           fi
-          echo "Selected project archive: $changed"
-          echo "zip=$changed" >> "$GITHUB_OUTPUT"
-  build:
-    needs: select-zip
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+          echo "zip=$zip_file" >> "$GITHUB_OUTPUT"
+          echo "Selected $zip_file"
+      - name: Unpack project
+        run: |
+          mkdir project
+          unzip -q -o "${{ steps.project.outputs.zip }}" -d project
+          settings=$(find project -name settings.gradle.kts -o -name settings.gradle | head -1)
+          if [ -z "$settings" ]; then echo "Gradle settings file not found"; exit 1; fi
+          echo "ROOT=$(dirname "$settings")" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: 17
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.2'
-      - name: Unpack latest project ZIP
-        env:
-          ZIP_NAME: ${{ needs.select-zip.outputs.zip }}
+      - name: Run optional project setup
         run: |
-          set -euo pipefail
-          mkdir -p project
-          unzip -q -o "$ZIP_NAME" -d project
-          SETTINGS="$(find project -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
-          if [ -z "$SETTINGS" ]; then echo "Gradle settings file not found inside ZIP"; exit 1; fi
-          ROOT="$(dirname "$SETTINGS")"
-          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
-          echo "ARTIFACT_NAME=$(basename "$ZIP_NAME" .zip)" >> "$GITHUB_ENV"
-      - name: Optional project preparation
-        run: |
-          cd "$PROJECT_ROOT"
+          cd "$ROOT"
           if [ -f prebuild.sh ]; then bash prebuild.sh; fi
       - name: Build debug APK
         run: |
-          cd "$PROJECT_ROOT"
+          cd "$ROOT"
           gradle assembleDebug --no-daemon
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ARTIFACT_NAME }}-debug-apk
-          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
+          name: nova-debug-apk
+          path: ${{ env.ROOT }}/**/*-debug.apk
           if-no-files-found: error
-          
