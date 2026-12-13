@@ -1,73 +1,69 @@
-name: Build APK
+name: Nova APK Builder
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
 jobs:
-  find:
+  select-zip:
     runs-on: ubuntu-latest
     outputs:
-      zips: ${{ steps.pick.outputs.zips }}
+      zip: ${{ steps.pick.outputs.zip }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
       - id: pick
+        shell: bash
         run: |
-          changed=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD 2>/dev/null | grep -E '\.zip$' | grep -v '/' || true)
+          set -euo pipefail
+          changed="$(git diff-tree --no-commit-id --name-only -r HEAD | grep -E '^[^/]+\.zip$' | tail -n 1 || true)"
           if [ -z "$changed" ]; then
-            best=0
-            for f in *.zip; do
-              [ -e "$f" ] || continue
-              t=$(git log -1 --format=%ct -- "$f" 2>/dev/null)
-              [ -z "$t" ] && t=0
-              if [ "$t" -ge "$best" ]; then best=$t; changed="$f"; fi
-            done
+            changed="$(find . -maxdepth 1 -type f -name '*.zip' -printf '%T@ %f\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)"
           fi
-          json=$(printf '%s\n' "$changed" | jq -R -s -c 'split("\n") | map(select(length>0))')
-          echo "zips=$json" >> "$GITHUB_OUTPUT"
+          if [ -z "$changed" ]; then
+            echo "No ZIP found in the repository root. Upload nova-v16.zip and commit it."
+            exit 1
+          fi
+          echo "Selected project archive: $changed"
+          echo "zip=$changed" >> "$GITHUB_OUTPUT"
   build:
-    needs: find
-    if: needs.find.outputs.zips != '[]'
+    needs: select-zip
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        zip: ${{ fromJson(needs.find.outputs.zips) }}
     steps:
       - uses: actions/checkout@v4
-      - name: Unpack project
-        env:
-          ZIP: ${{ matrix.zip }}
-        run: |
-          mkdir project
-          unzip -q -o "$ZIP" -d project
-          s=$(find project -name settings.gradle.kts -o -name settings.gradle | head -1)
-          if [ -z "$s" ]; then echo "No Gradle project found"; exit 1; fi
-          echo "ROOT=$(dirname "$s")" >> "$GITHUB_ENV"
-          echo "ART=$(basename "$ZIP" .zip | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_ENV"
-      - name: Project setup script (optional)
-        run: |
-          cd "$ROOT"
-          if [ -f prebuild.sh ]; then bash prebuild.sh; fi
-      - name: Choose Gradle version
-        run: |
-          cd "$ROOT"
-          v=8.2
-          if [ -f gradle-version.txt ]; then v=$(tr -d ' \r\n' < gradle-version.txt); fi
-          echo "GV=$v" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: ${{ env.GV }}
-      - name: Build
+          gradle-version: '8.2'
+      - name: Unpack latest project ZIP
+        env:
+          ZIP_NAME: ${{ needs.select-zip.outputs.zip }}
         run: |
-          cd "$ROOT"
+          set -euo pipefail
+          mkdir -p project
+          unzip -q -o "$ZIP_NAME" -d project
+          SETTINGS="$(find project -type f \( -name settings.gradle.kts -o -name settings.gradle \) -print -quit)"
+          if [ -z "$SETTINGS" ]; then echo "Gradle settings file not found inside ZIP"; exit 1; fi
+          ROOT="$(dirname "$SETTINGS")"
+          echo "PROJECT_ROOT=$ROOT" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=$(basename "$ZIP_NAME" .zip)" >> "$GITHUB_ENV"
+      - name: Optional project preparation
+        run: |
+          cd "$PROJECT_ROOT"
+          if [ -f prebuild.sh ]; then bash prebuild.sh; fi
+      - name: Build debug APK
+        run: |
+          cd "$PROJECT_ROOT"
           gradle assembleDebug --no-daemon
-      - uses: actions/upload-artifact@v4
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ART }}
-          path: ${{ env.ROOT }}/**/*-debug.apk
+          name: ${{ env.ARTIFACT_NAME }}-debug-apk
+          path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
           
