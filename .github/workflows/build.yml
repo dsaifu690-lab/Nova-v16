@@ -1,0 +1,73 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  find:
+    runs-on: ubuntu-latest
+    outputs:
+      zips: ${{ steps.pick.outputs.zips }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        run: |
+          changed=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD 2>/dev/null | grep -E '\.zip$' | grep -v '/' || true)
+          if [ -z "$changed" ]; then
+            best=0
+            for f in *.zip; do
+              [ -e "$f" ] || continue
+              t=$(git log -1 --format=%ct -- "$f" 2>/dev/null)
+              [ -z "$t" ] && t=0
+              if [ "$t" -ge "$best" ]; then best=$t; changed="$f"; fi
+            done
+          fi
+          json=$(printf '%s\n' "$changed" | jq -R -s -c 'split("\n") | map(select(length>0))')
+          echo "zips=$json" >> "$GITHUB_OUTPUT"
+  build:
+    needs: find
+    if: needs.find.outputs.zips != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zip: ${{ fromJson(needs.find.outputs.zips) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack project
+        env:
+          ZIP: ${{ matrix.zip }}
+        run: |
+          mkdir project
+          unzip -q -o "$ZIP" -d project
+          s=$(find project -name settings.gradle.kts -o -name settings.gradle | head -1)
+          if [ -z "$s" ]; then echo "No Gradle project found"; exit 1; fi
+          echo "ROOT=$(dirname "$s")" >> "$GITHUB_ENV"
+          echo "ART=$(basename "$ZIP" .zip | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_ENV"
+      - name: Project setup script (optional)
+        run: |
+          cd "$ROOT"
+          if [ -f prebuild.sh ]; then bash prebuild.sh; fi
+      - name: Choose Gradle version
+        run: |
+          cd "$ROOT"
+          v=8.2
+          if [ -f gradle-version.txt ]; then v=$(tr -d ' \r\n' < gradle-version.txt); fi
+          echo "GV=$v" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GV }}
+      - name: Build
+        run: |
+          cd "$ROOT"
+          gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART }}
+          path: ${{ env.ROOT }}/**/*-debug.apk
+          
